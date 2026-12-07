@@ -1,0 +1,515 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/dev/gamebot app/src/main/res/values app/src/main/res/xml
+          echo "org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8" > gradle.properties
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GameBot"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "dev.gamebot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "dev.gamebot"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+
+              // Один и тот же ключ для каждой сборки: новая версия ставится поверх старой
+              // без удаления приложения и без потери настроек.
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".GameWatcherService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <service
+                      android:name=".ScreenCaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">GameBot</string>
+              <string name="accessibility_description">GameBot определяет, какая игра открыта, показывает плавающее окно и выполняет нажатия только в тех играх, которые вы разрешили.</string>
+          </resources>
+          EOF_FILE
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:description="@string/accessibility_description"
+              android:notificationTimeout="50" />
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/Prefs.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          /** Настройки цели для одной игры. */
+          data class GameCfg(
+              val r: Int = 255,
+              val g: Int = 0,
+              val b: Int = 0,
+              val tol: Int = 40,             // допуск по цвету (0-255)
+              val pick: String = "largest",  // largest | center
+              val cooldownMs: Long = 350,    // пауза между нажатиями
+              val minArea: Int = 150,        // минимальный размер цели, px
+              val block: Int = 8,            // шаг сетки поиска, px
+          )
+
+          /** Список разрешённых игр и настройки каждой. Хранится на телефоне. */
+          object Prefs {
+              private var sp: SharedPreferences? = null
+
+              @Volatile
+              var allowed: Set<String> = emptySet()
+                  private set
+
+              fun init(ctx: Context) {
+                  if (sp != null) return
+                  val s = ctx.applicationContext.getSharedPreferences("gamebot", Context.MODE_PRIVATE)
+                  sp = s
+                  allowed = HashSet(s.getStringSet("allowed", emptySet()) ?: emptySet())
+              }
+
+              fun setAllowed(pkg: String, on: Boolean) {
+                  val n = HashSet(allowed)
+                  if (on) n.add(pkg) else n.remove(pkg)
+                  allowed = n
+                  sp?.edit()?.putStringSet("allowed", HashSet(n))?.apply()
+              }
+
+              fun cfg(pkg: String): GameCfg {
+                  val s = sp?.getString("cfg_$pkg", null) ?: return GameCfg()
+                  return try {
+                      val p = s.split(",")
+                      GameCfg(
+                          r = p[0].toInt(), g = p[1].toInt(), b = p[2].toInt(),
+                          tol = p[3].toInt(), pick = p[4], cooldownMs = p[5].toLong(),
+                      )
+                  } catch (e: Exception) {
+                      GameCfg()
+                  }
+              }
+
+              fun saveCfg(pkg: String, c: GameCfg) {
+                  sp?.edit()?.putString("cfg_$pkg", "${c.r},${c.g},${c.b},${c.tol},${c.pick},${c.cooldownMs}")?.apply()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/dev/gamebot/Bot.kt <<'EOF_FILE'
+          package dev.gamebot
+
+          import android.content.Context
+          import android.graphics.Rect
+          import android.os.Handler
+          import android.os.Looper
+          import java.nio.ByteBuffer
+          import java.util.Arrays
+          import kotlin.math.abs
+          import kotlin.math.max
+
+          /**
+           * Общее состояние и "мозг" бота.
+           * Сейчас мозг простой: ищет на экране пятна нужного цвета и нажимает на них.
+           * Следующие шаги: нейросеть-детектор и ИИ, который понимает обычный текст.
+           */
+          object Bot {
+              private const val HELP = """Команды:
+          • старт / стоп
+          • цвет красный  |  цвет 255 0 0  |  цвет #ff0000
+          • допуск 40  (0–120, больше = шире подбор цвета)
+          • цель крупная | центр
+          • интервал 350  (пауза между нажатиями, мс)
+          • статус
+
+          Бот нажимает на пятна выбранного цвета. Понимание обычных фраз добавим следующим шагом."""
+
+              private val main = Handler(Looper.getMainLooper())
+              private var app: Context? = null
+
+              @Volatile var currentPkg: String? = null
+              @Volatile var armed = false
+              @Volatile var visionOn = false
+              @Volatile var overlayRect: Rect? = null
+              @Volatile var cfg = GameCfg()
+              @Volatile var goal = ""
+
+              var onLog: ((String) -> Unit)? = null
+              var onStatus: ((String) -> Unit)? = null
+              var onGameOpened: (() -> Unit)? = null
+
+              // буферы анализа кадра (используются только в потоке захвата)
+              private var mask = BooleanArray(0)
+              private var seen = BooleanArray(0)
+              private var queue = IntArray(0)
+              private var frames = 0
+              private var lastStat = System.nanoTime()
+              private var lastAction = 0L
+              private var procMs = 0.0
+              private var lastTargets = 0
+
+              private val colors = mapOf(
+                  "красн" to intArrayOf(255, 0, 0),
+                  "зелен" to intArrayOf(0, 255, 0),
+                  "зелён" to intArrayOf(0, 255, 0),
+                  "син" to intArrayOf(0, 0, 255),
+                  "голуб" to intArrayOf(0, 255, 255),
+                  "жёлт" to intArrayOf(255, 255, 0),
+                  "желт" to intArrayOf(255, 255, 0),
+                  "оранж" to intArrayOf(255, 165, 0),
+                  "фиолет" to intArrayOf(160, 32, 240),
+                  "розов" to intArrayOf(255, 105, 180),
+                  "бел" to intArrayOf(255, 255, 255),
+              )
+
+              fun init(ctx: Context) {
+                  app = ctx.applicationContext
+                  Prefs.init(ctx)
+              }
+
+              fun say(msg: String) {
+                  main.post { onLog?.invoke(msg) }
+              }
+
+              private fun status(msg: String) {
+                  main.post { onStatus?.invoke(msg) }
+              }
+
+              fun isGameActive(): Boolean {
+                  val p = currentPkg ?: return false
+                  return p in Prefs.allowed
+              }
+
+              private fun gameName(pkg: String): String {
+                  return try {
+                      val pm = app!!.packageManager
+                      pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+                  } catch (e: Exception) {
+                      pkg
+                  }
+              }
+
+              /** Служба доступности сообщила, что на экране другое приложение. */
+              fun onForeground(pkg: String) {
+                  if (pkg == currentPkg) return
+                  val wasGame = isGameActive()
+                  currentPkg = pkg
+                  armed = false
+                  if (pkg in Prefs.allowed) {
+                      cfg = Prefs.cfg(pkg)
+                      say("Вижу игру «${gameName(pkg)}». Что мне делать?\n(старт · стоп · цвет · допуск · цель · интервал · помощь)")
+                      main.post { onGameOpened?.invoke() }
+                  } else {
+                      if (wasGame) say("Игра закрыта — пауза.")
+                      status("Пауза: открыта не разрешённая игра")
+                  }
+              }
+
+              fun start() {
+                  if (!isGameActive()) { say("Сначала открой игру из списка разрешённых."); return }
+                  if (!visionOn) { say("Зрение выключено. Открой GameBot и нажми «Включить зрение»."); return }
+                  if (GameWatcherService.instance == null) { say("Служба доступности не работает."); return }
+                  armed = true
+                  say("▶ Играю. Кнопка ■ останавливает меня сразу.")
+              }
+
+              fun stop() {
+                  say(if (armed) "■ Остановлено." else "Я и так стою.")
+                  armed = false
+              }
+
+              private fun update(c: GameCfg) {
+                  cfg = c
+                  currentPkg?.let { Prefs.saveCfg(it, c) }
+              }
+
+              /** Текст игрока из чата. */
+              fun handleUserText(raw: String) {
+                  val t = raw.trim().lowercase()
+                  val inGame = isGameActive()
+                  when {
+                      t in listOf("старт", "start", "go", "играй", "начинай", "поехали") -> start()
+                      t in listOf("стоп", "stop", "хватит", "остановись", "пауза") -> stop()
+                      t == "помощь" || t == "help" || t == "?" -> say(HELP)
+                      t == "статус" -> say(statusText())
+                      t.startsWith("цвет") || t.startsWith("color") -> {
+                          val c = parseColor(t)
+                          if (!inGame) say("Открой игру, потом задай цвет.")
+                          else if (c == null) say("Не понял цвет. Примеры: «цвет красный», «цвет 255 0 0», «цвет #ff0000».")
+                          else {
+                              update(cfg.copy(r = c[0], g = c[1], b = c[2]))
+                              say("Цвет цели: ${c[0]}, ${c[1]}, ${c[2]}")
+                          }
+                      }
+                      t.startsWith("допуск") -> {
+                          val n = Regex("\\d+").find(t)?.value?.toIntOrNull()
+                          if (!inGame) say("Открой игру, потом задай допуск.")
+                          else if (n == null) say("Напиши число, например «допуск 40».")
+                          else {
+                              update(cfg.copy(tol = n.coerceIn(0, 120)))
+                              say("Допуск: ${cfg.tol}")
+                          }
+                      }
+                      t.startsWith("интервал") -> {
+                          val n = Regex("\\d+").find(t)?.value?.toLongOrNull()
+                          if (!inGame) say("Открой игру, потом задай интервал.")
+                          else if (n == null) say("Напиши число в мс, например «интервал 350».")
+                          else {
+                              update(cfg.copy(cooldownMs = n.coerceIn(30L, 5000L)))
+                              say("Интервал: ${cfg.cooldownMs} мс")
+                          }
+                      }
+                      t.startsWith("цель") -> {
+                          if (!inGame) say("Открой игру, потом выбери цель.")
+                          else if (t.contains("центр") || t.contains("ближ")) {
+                              update(cfg.copy(pick = "center"))
+                              say("Буду бить цель, ближайшую к центру экрана.")
+                          } else {
+                              update(cfg.copy(pick = "largest"))
+                              say("Буду бить самую крупную цель.")
+                          }
+                      }
+                      else -> {
+                          goal = raw
+                          say("Записал задачу: «$raw».\nСвободный текст я пока не понимаю — это сделает ИИ на следующем шаге. Сейчас доступны команды, напиши «помощь».")
+                      }
+                  }
+              }
+
+              private fun statusText(): String {
+                  val p = currentPkg
+                  if (p == null || p !in Prefs.allowed) return "Разрешённая игра не открыта."
+                  val c = cfg
+                  val mode = if (armed) "играю" else "жду"
+                  val pick = if (c.pick == "center") "ближняя к центру" else "самая крупная"
+                  val vision = if (visionOn) "вкл" else "выкл"
+                  return "Игра: ${gameName(p)}\nРежим: $mode\nЦвет цели: ${c.r}, ${c.g}, ${c.b} (допуск ${c.tol})\nВыбор цели: $pick\nИнтервал: ${c.cooldownMs} мс\nЗрение: $vision"
+              }
+
+              private fun parseColor(t: String): IntArray? {
+                  Regex("#([0-9a-f]{6})").find(t)?.let {
+                      val v = it.groupValues[1].toInt(16)
+                      return intArrayOf((v shr 16) and 255, (v shr 8) and 255, v and 255)
+                  }
+                  val nums = Regex("\\d+").findAll(t).map { it.value.toInt() }.toList()
+                  if (nums.size >= 3 && nums.take(3).all { it in 0..255 }) return intArrayOf(nums[0], nums[1], nums[2])
+                  for ((name, rgb) in colors) if (t.contains(name)) return rgb
+                  return null
+              }
+
+              // ------------------------------------------------------------ зрение + руки
+
+              /** Вызывается для каждого кадра экрана (поток захвата). */
+              fun onFrame(buf: ByteBuffer, w: Int, h: Int, rowStride: Int, pixStride: Int) {
+                  frames++
+                  val active = isGameActive()
+                  if (!active && armed) armed = false
+                  if (active && armed) analyze(buf, w, h, rowStride, pixStride)
+                  val now = System.nanoTime()
+                  if (now - lastStat >= 1_000_000_000L) {
+                      val fps = frames * 1e9 / (now - lastStat)
+                      frames = 0
+                      lastStat = now
+                      if (active) {
+                          status("%s · %.0f к/с · %.1f мс · целей: %d".format(if (armed) "ИГРАЮ" else "жду", fps, procMs, lastTargets))
+                      }
+                  }
+              }
+
+              private fun analyze(buf: ByteBuffer, w: Int, h: Int, rs: Int, ps: Int) {
+                  val t0 = System.nanoTime()
+                  val c = cfg
+                  val bl = c.block
+                  val gw = w / bl
+                  val gh = h / bl
+                  if (gw < 2 || gh < 2) return
+                  val n = gw * gh
+                  if (mask.size != n) {
+                      mask = BooleanArray(n)
+                      seen = BooleanArray(n)
+                      queue = IntArray(n)
+                  } else {
+                      Arrays.fill(mask, false)
+                      Arrays.fill(seen, false)
+                  }
+                  val ov = overlayRect
+                  for (gy in 0 until gh) {
+                      val py = gy * bl + bl / 2
+                      val rowOff = py * rs
+                      for (gx in 0 until gw) {
+                          val px = gx * bl + bl / 2
+                          if (ov != null && ov.contains(px, py)) continue
+                          val o = rowOff + px * ps
+                          val r = buf.get(o).toInt() and 0xFF
+                          val g = buf.get(o + 1).toInt() and 0xFF
+                          val b = buf.get(o + 2).toInt() and 0xFF
+                          if (abs(r - c.r) <= c.tol && abs(g - c.g) <= c.tol && abs(b - c.b) <= c.tol) {
+                              mask[gy * gw + gx] = true
+                          }
+                      }
+                  }
+
+                  val minCells = max(1, c.minArea / (bl * bl))
+                  val cx0 = w / 2.0
+                  val cy0 = h / 2.0
+                  var found = 0
+                  var bestScore = -Double.MAX_VALUE
+                  var bestX = 0.0
+                  var bestY = 0.0
+                  for (i in 0 until n) {
+                      if (!mask[i] || seen[i]) continue
+                      var head = 0
+                      var tail = 0
+                      queue[tail++] = i
+                      seen[i] = true
+                      var sx = 0L
+                      var sy = 0L
+                      while (head < tail) {
+                          val cur = queue[head++]
+                          val x = cur % gw
+                          val y = cur / gw
+                          sx += x
+                          sy += y
+                          if (x > 0 && mask[cur - 1] && !seen[cur - 1]) { seen[cur - 1] = true; queue[tail++] = cur - 1 }
+                          if (x < gw - 1 && mask[cur + 1] && !seen[cur + 1]) { seen[cur + 1] = true; queue[tail++] = cur + 1 }
+                          if (y > 0 && mask[cur - gw] && !seen[cur - gw]) { seen[cur - gw] = true; queue[tail++] = cur - gw }
+                          if (y < gh - 1 && mask[cur + gw] && !seen[cur + gw]) { seen[cur + gw] = true; queue[tail++] = cur + gw }
+                      }
+                      if (tail < minCells) continue
+                      found++
+                      val tx = (sx.toDouble() / tail + 0.5) * bl
+                      val ty = (sy.toDouble() / tail + 0.5) * bl
+                      val score = if (c.pick == "center") -((tx - cx0) * (tx - cx0) + (ty - cy0) * (ty - cy0)) else tail.toDouble()
+                      if (score > bestScore) {
+                          bestScore = score
+                          bestX = tx
+                          bestY = ty
+                      }
+                  }
+                  lastTargets = found
+
+                  val nowMs = System.currentTimeMillis()
+                  if (found > 0 && nowMs - lastAction >= c.cooldownMs) {
+                      val svc = GameWatcherService.instance
+                      if (svc == null) {
+                          armed = false
+                          say("Служба доступности отключена — остановился.")
+                          return
+                      }
+                      lastAction = nowMs
+                      svc.tap(bestX.toFloat(), bestY.toFloat())
+                  }
+                  val ms = (System.nanoTime() - t0) / 1e6
+                  procMs = procMs * 0.9 + ms * 0.1
+              }
+          }
+          EOF_FILE
